@@ -192,21 +192,21 @@ fn build_gives_simpl_files_to_the_compiler_and_exports_them() {
     let output = build("[build]\nsimpl_files = []\n");
     let text = String::from_utf8_lossy(&output.stderr).into_owned() + &String::from_utf8_lossy(&output.stdout);
     assert!(!output.status.success(), "{text}");
-    // The compiler names the file by its key: relative to the contract.
-    assert!(text.contains("`../raw/equal.simpl` was not given"), "{text}");
+    // The compiler names the file by its key: relative to the project root.
+    assert!(text.contains("`raw/equal.simpl` was not given"), "{text}");
 
     let output = build("");
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let artifacts = root.join("src/artifacts");
 
-    // The raw file is mirrored like the sources, and the flattened contract names it relatively.
+    // The raw file is mirrored like the sources, and the flattened contract names it by its key.
     assert_eq!(
         fs::read_to_string(artifacts.join("simf/raw/equal.simpl")).unwrap(),
         fs::read_to_string(src.join("raw/equal.simpl")).unwrap()
     );
 
     let flattened = fs::read_to_string(artifacts.join("simf/contracts/main.simf")).unwrap();
-    assert!(flattened.contains("path = \"../raw/equal.simpl\""), "{flattened}");
+    assert!(flattened.contains("path = \"raw/equal.simpl\""), "{flattened}");
 
     let metadata = fs::read_to_string(artifacts.join("metadata.json")).unwrap();
     assert!(!metadata.contains(root.to_str().unwrap()), "{metadata}");

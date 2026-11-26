@@ -303,8 +303,8 @@ impl Program {
     pub fn new(source: impl Into<Arc<str>>, arguments: impl Into<Arguments>) -> Self {
         Self {
             source: source.into(),
-            // Until `with_raw_sources`, raw files are read from disk, as for a source file.
-            raw_sources: RawSources::from_disk(),
+            // Until `with_raw_sources`, only absolute raw paths can be read (from disk).
+            raw_sources: RawSources::new(),
             pub_key: tr_unspendable_key(),
             arguments: arguments.into(),
             storage: Vec::new(),
@@ -324,7 +324,10 @@ impl Program {
         P: Into<Arc<str>>,
         T: Into<Arc<str>>,
     {
-        self.raw_sources = raw_sources.into_iter().collect();
+        self.raw_sources = raw_sources
+            .into_iter()
+            .map(|(path, text)| (path.into(), text.into()))
+            .collect();
         // Other raw code changes the CMR
         self.compiled = Arc::new(OnceLock::new());
         self.spend_info = OnceLock::new();

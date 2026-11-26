@@ -1629,7 +1629,7 @@ dependencies = [
 [[package]]
 name = "simplicityhl"
 version = "0.9.0"
-source = "git+https://github.com/ikripaka/SimplicityHL.git?branch=feat%2Fsimplicity-support#d6071ddb6a6f404e9b99b86ca8168fe302c13425"
+source = "git+https://github.com/ikripaka/SimplicityHL.git?branch=feat%2Fsimplicity-support#610cbd87d582e9eba045d933bdca9748507f05cf"
 dependencies = [
  "ariadne",
  "base64 0.21.7",
@@ -1639,7 +1639,6 @@ dependencies = [
  "getrandom 0.2.17",
  "itertools",
  "miniscript",
- "pathdiff",
  "semver",
  "serde",
  "serde_json",

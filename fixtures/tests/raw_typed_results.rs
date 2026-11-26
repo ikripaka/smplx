@@ -44,12 +44,13 @@ fn increment(mut x: [u8; 32]) -> [u8; 32] {
     x
 }
 
-// The raw files sit in different directories: one below the contract, one beside it.
+// The raw files sit in different directories: one below the contract, one beside it. Their keys
+// are relative to the project root (`src_dir`), not to the contract.
 #[simplex::test]
 fn raw_typed_results_from_different_paths(_: simplex::TestContext) -> anyhow::Result<()> {
     let program = TypedResultsProgram::new(Arguments::default());
     let raw_paths: Vec<_> = TypedResultsProgram::RAW_SOURCES.iter().map(|(path, _)| *path).collect();
-    assert_eq!(raw_paths, ["arith/identity.simpl", "../raw_lib/choose.simpl"]);
+    assert_eq!(raw_paths, ["raw_results/arith/identity.simpl", "raw_lib/choose.simpl"]);
     let compiled = program.as_ref().load()?;
 
     let mut mid = [0u8; 32];

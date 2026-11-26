@@ -1,21 +1,26 @@
 use std::fs::File;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use proc_macro2::Span;
 use syn::parse::{Parse, ParseStream};
 use syn::spanned::Spanned;
-use syn::{Expr, ExprLit, Lit};
+use syn::{Expr, ExprLit, Lit, LitStr, Token};
 
 pub struct SynFilePath {
     path_literal: String,
+    /// The directory the `extern fn` paths of the file are relative to: the project root they
+    /// were keyed by. Defaults to the directory of the file.
+    raw_root_literal: Option<String>,
 }
 
 pub struct SimfContent {
     pub content: String,
     pub contract_name: String,
     pub path: PathBuf,
+    /// The directory the `extern fn` paths of `content` are relative to.
+    pub raw_root: PathBuf,
 }
 
 impl Parse for SynFilePath {
@@ -26,28 +31,46 @@ impl Parse for SynFilePath {
             _ => Err(syn::Error::new(expr.span(), "Expected string literal")),
         }?;
 
-        Ok(Self { path_literal })
+        let mut raw_root_literal = None;
+        if input.parse::<Option<Token![,]>>()?.is_some() && !input.is_empty() {
+            let key = input.parse::<syn::Ident>()?;
+            if key != "raw_root" {
+                return Err(syn::Error::new(key.span(), "Expected `raw_root = \"<dir>\"`"));
+            }
+            input.parse::<Token![=]>()?;
+            raw_root_literal = Some(input.parse::<LitStr>()?.value());
+            input.parse::<Option<Token![,]>>()?;
+        }
+
+        Ok(Self {
+            path_literal,
+            raw_root_literal,
+        })
     }
 }
 
 impl SynFilePath {
+    /// A path literal of the macro: relative to `CARGO_MANIFEST_DIR` unless absolute.
+    fn resolve(literal: &str) -> syn::Result<PathBuf> {
+        let path = PathBuf::from_str(literal).unwrap();
+
+        if path.is_absolute() {
+            return Ok(path);
+        }
+
+        let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").map_err(|_| {
+            syn::Error::new(
+                proc_macro2::Span::call_site(),
+                "CARGO_MANIFEST_DIR not set - macro must be used within a Cargo workspace",
+            )
+        })?;
+
+        Ok(PathBuf::from(manifest_dir).join(literal))
+    }
+
     #[inline]
     fn validate_path(&self) -> syn::Result<PathBuf> {
-        let mut path = PathBuf::from_str(&self.path_literal).unwrap();
-
-        if !path.is_absolute() {
-            let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").map_err(|_| {
-                syn::Error::new(
-                    proc_macro2::Span::call_site(),
-                    "CARGO_MANIFEST_DIR not set - macro must be used within a Cargo workspace",
-                )
-            })?;
-
-            let mut path_local = PathBuf::from(manifest_dir);
-            path_local.push(&self.path_literal);
-
-            path = path_local;
-        }
+        let path = Self::resolve(&self.path_literal)?;
 
         if !path.is_file() {
             return Err(syn::Error::new(
@@ -72,7 +95,12 @@ impl SimfContent {
     pub fn new(syn_file_path: &SynFilePath) -> syn::Result<Self> {
         let path = syn_file_path.validate_path()?;
 
-        Self::extract_content_from_path(&path).map_err(|e| syn::Error::new(Span::call_site(), e))
+        let mut content = Self::extract_content_from_path(&path).map_err(|e| syn::Error::new(Span::call_site(), e))?;
+        if let Some(raw_root) = &syn_file_path.raw_root_literal {
+            content.raw_root = SynFilePath::resolve(raw_root)?;
+        }
+
+        Ok(content)
     }
 
     /// Extracts the contract content from the path and prepares the contract name.
@@ -101,6 +129,7 @@ impl SimfContent {
             content,
             contract_name,
             path: path.clone(),
+            raw_root: path.parent().map(Path::to_path_buf).unwrap_or_default(),
         })
     }
 

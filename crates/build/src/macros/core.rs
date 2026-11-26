@@ -1,4 +1,5 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use proc_macro2::Span;
 use quote::quote;
@@ -76,9 +77,9 @@ fn construct_program_helpers(
 }
 
 /// The raw Simplicity files of the contract's `extern fn` declarations: their declared paths
-/// (keys), and where `simplex build` mirrored them beside the contract.
+/// (keys, relative to the project root), and where `simplex build` mirrored them under `raw_root`.
 fn declared_raw_files(content: &SimfContent) -> syn::Result<Vec<(String, PathBuf)>> {
-    let raw_root = content.path.parent().map(Path::to_path_buf).unwrap_or_default();
+    let raw_root = &content.raw_root;
     let keys = TemplateAst::declared_raw_paths(&content.content, &UnstableFeatures::all())
         .map_err(|diags| call_site_error(diags.render_to_string()))?;
 
@@ -93,7 +94,7 @@ fn compile_simf(content: &SimfContent, raw_files: &[(String, PathBuf)]) -> syn::
     for (key, file) in raw_files {
         let text = std::fs::read_to_string(file)
             .map_err(|e| call_site_error(format!("cannot read raw Simplicity file '{}': {e}", file.display())))?;
-        raw_sources.insert(key.as_str(), text);
+        raw_sources.insert(Arc::from(key.as_str()), Arc::from(text));
     }
 
     TemplateAst::new_with_raw_sources(
