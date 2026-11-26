@@ -8,9 +8,11 @@ use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use serde::Serialize;
 
+use simplicityhl::RawSources;
 use simplicityhl::TemplateAst;
 use simplicityhl::UnstableFeatures;
 use simplicityhl::ast::ElementsJetHinter;
+use simplicityhl::parse::SimplicityParser;
 use simplicityhl::resolution::DependencyMap;
 use simplicityhl::resolution::ValidatedDeps;
 use simplicityhl::source::CanonPath;
@@ -18,13 +20,17 @@ use simplicityhl::source::CanonSourceFile;
 
 use crate::contract_id::ContractId;
 use crate::macros::codegen::{
-    construct_program_name, convert_contract_name_to_contract_module, convert_contract_name_to_contract_source_const,
+    construct_program_name, convert_contract_name_to_contract_module,
+    convert_contract_name_to_contract_raw_sources_const, convert_contract_name_to_contract_source_const,
 };
 use crate::macros::parse::SimfContent;
 
 use super::error::BuildError;
 
 const METADATA_FILENAME: &str = "metadata.json";
+
+/// The root entry of a raw Simplicity file that an `extern fn` imports.
+const RAW_EXPORT_ROOT: &str = "export";
 
 pub struct ArtifactsGenerator {}
 
@@ -41,6 +47,9 @@ struct SimfArtifact {
     mirrored_path: PathBuf,
     /// Contract name extracted from the `.simf` source file.
     contract_name: String,
+    /// The directory under `out_dir/simf/` that mirrors `base_dir`: the flattened `extern fn`
+    /// paths and the mirrored raw files are relative to it.
+    raw_root: PathBuf,
 }
 
 #[derive(Default)]
@@ -49,9 +58,23 @@ struct TreeNode {
     dirs: HashMap<String, TreeNode>,
 }
 
+/// A raw Simplicity (`.simpl`) file of the project.
+struct RawFile {
+    /// Path relative to `base_dir`, with `/` separators; mirrored under `out_dir/simf/`.
+    relative_path: String,
+    text: Arc<str>,
+}
+
 #[derive(Default, Serialize)]
 struct Metadata {
-    sources: BTreeMap<String, SourceEntry>,
+    sources: Sources,
+}
+
+/// The sources of the artifacts, by path relative to `base_dir`.
+#[derive(Default, Serialize)]
+struct Sources {
+    simplicityhl: BTreeMap<String, SourceEntry>,
+    simplicity: BTreeMap<String, RawEntry>,
 }
 
 #[derive(Serialize)]
@@ -60,16 +83,32 @@ struct SourceEntry {
     content: String,
 }
 
+/// A `.simpl` file, copied beside the flattened contracts.
+#[derive(Serialize)]
+struct RawEntry {
+    /// SHA-256 of the file.
+    sha256: String,
+    /// The entries contracts import from it, with their CMRs.
+    entries: BTreeMap<String, String>,
+}
+
 impl ArtifactsGenerator {
     pub fn generate_artifacts(
         root_dir: &Path,
         out_dir: impl AsRef<Path>,
         base_dir: impl AsRef<Path>,
         simfs: &[impl AsRef<Path>],
+        simpls: &[impl AsRef<Path>],
         validated_deps: &ValidatedDeps,
     ) -> Result<(), BuildError> {
         let out_dir = out_dir.as_ref();
         let base_dir = base_dir.as_ref();
+        let raw_files = Self::read_raw_files(simpls, base_dir)?;
+        // The compiler keys raw files by their path relative to the project root, `base_dir`.
+        let raw_sources: RawSources = raw_files
+            .iter()
+            .map(|raw| (Arc::from(raw.relative_path.as_str()), Arc::clone(&raw.text)))
+            .collect();
 
         let json_metadata_file = out_dir.join(METADATA_FILENAME);
 
@@ -88,8 +127,36 @@ impl ArtifactsGenerator {
 
         let artifacts = simfs
             .iter()
-            .map(|s| Self::process_simf(s.as_ref(), base_dir, validated_deps, &simf_out_dir, &mut metadata))
+            .map(|s| {
+                Self::process_simf(
+                    s.as_ref(),
+                    base_dir,
+                    validated_deps,
+                    &raw_files,
+                    &raw_sources,
+                    &simf_out_dir,
+                    &mut metadata,
+                )
+            })
             .collect::<Result<Vec<_>, _>>()?;
+
+        // Every contract compiled: mirror the raw files beside them, where their flattened
+        // `extern fn` paths point.
+        for raw in &raw_files {
+            let target = simf_out_dir.join(&raw.relative_path);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&target, raw.text.as_bytes())?;
+            metadata
+                .sources
+                .simplicity
+                .entry(raw.relative_path.clone())
+                .or_insert_with(|| RawEntry {
+                    sha256: sha256_hex(raw.text.as_bytes()),
+                    entries: BTreeMap::new(),
+                });
+        }
 
         let file = std::fs::File::create(&json_metadata_file)?;
         serde_json::to_writer_pretty(BufWriter::new(file), &metadata)?;
@@ -123,6 +190,8 @@ impl ArtifactsGenerator {
         source: &Path,
         base_dir: &Path,
         validated_deps: &ValidatedDeps,
+        raw_files: &[RawFile],
+        raw_sources: &RawSources,
         simf_out_dir: &Path,
         metadata: &mut Metadata,
     ) -> Result<SimfArtifact, BuildError> {
@@ -137,11 +206,38 @@ impl ArtifactsGenerator {
             fs::create_dir_all(parent)?;
         }
 
-        let source_entry = Self::process_content(source, base_dir, validated_deps)?;
+        let (source_entry, raw_imports) = Self::process_content(source, base_dir, validated_deps, raw_sources)?;
+        // The compiler reads a raw file that is not given from disk, but only the given ones are
+        // mirrored into the artifacts: a contract must not import any other.
+        if let Some(key) = raw_imports.iter().find(|key| !raw_sources.contains_key(*key)) {
+            return Err(BuildError::GenerationFailed(format!(
+                "the raw Simplicity file `{key}` was not given: add it to `simpl_files`"
+            )));
+        }
         fs::write(&mirrored_path, &source_entry.content)?;
 
+        // Import keys and metadata paths are both relative to `base_dir`.
+        for key in raw_imports {
+            if let Some(raw) = raw_files.iter().find(|raw| *raw.relative_path == *key) {
+                let cmr = ElementsJetHinter
+                    .parse_simplicity(&raw.text)
+                    .map_err(|e| BuildError::GenerationFailed(format!("{key}: {e}")))?
+                    .cmr();
+                metadata
+                    .sources
+                    .simplicity
+                    .entry(raw.relative_path.clone())
+                    .or_insert_with(|| RawEntry {
+                        sha256: sha256_hex(raw.text.as_bytes()),
+                        entries: BTreeMap::new(),
+                    })
+                    .entries
+                    .insert(RAW_EXPORT_ROOT.to_owned(), cmr.to_string());
+            }
+        }
+
         let relative_path_str = relative_path.display().to_string();
-        metadata.sources.insert(relative_path_str, source_entry);
+        metadata.sources.simplicityhl.insert(relative_path_str, source_entry);
 
         let contract_name = SimfContent::extract_content_from_path(&source.to_path_buf())
             .map_err(BuildError::FailedToExtractContent)?
@@ -151,7 +247,28 @@ impl ArtifactsGenerator {
             relative_path,
             mirrored_path,
             contract_name,
+            raw_root: simf_out_dir.to_path_buf(),
         })
+    }
+
+    /// Reads the project's `.simpl` files, by path relative to `base_dir`.
+    fn read_raw_files(simpls: &[impl AsRef<Path>], base_dir: &Path) -> Result<Vec<RawFile>, BuildError> {
+        let canon_base = base_dir.canonicalize().unwrap_or_else(|_| base_dir.to_path_buf());
+
+        simpls
+            .iter()
+            .map(|path| {
+                let path = path.as_ref();
+                let relative = path
+                    .strip_prefix(base_dir)
+                    .or_else(|_| path.strip_prefix(&canon_base))
+                    .map_err(BuildError::NoBasePathForGeneration)?;
+                Ok(RawFile {
+                    relative_path: to_key(relative)?,
+                    text: Arc::from(fs::read_to_string(path)?),
+                })
+            })
+            .collect()
     }
 
     /// Reads and processes the content of a `.simf` file.
@@ -159,26 +276,30 @@ impl ArtifactsGenerator {
         source: &Path,
         project_root: &Path,
         validated_deps: &ValidatedDeps,
-    ) -> Result<SourceEntry, BuildError> {
+        raw_sources: &RawSources,
+    ) -> Result<(SourceEntry, Vec<Arc<str>>), BuildError> {
         let canon_source = CanonPath::canonicalize(source).map_err(BuildError::PathCanonicalization)?;
         let content = fs::read_to_string(source)?;
         let canon_source_file = CanonSourceFile::new(canon_source, Arc::from(content));
         let dependency_map = Self::build_dependency_map(validated_deps, project_root)?;
 
-        let template = TemplateAst::new_with_dep(
+        let template = TemplateAst::new_with_dep_and_raw_sources(
             canon_source_file.clone(),
             &dependency_map,
             &UnstableFeatures::all(),
             Box::new(ElementsJetHinter),
+            raw_sources,
         )
-        .map_err(|diags| BuildError::DryRun(diags.to_string()))?;
+        .map_err(|diags| BuildError::CompilerDiagnostics(Box::new(diags)))?;
         let flattened = TemplateAst::flatten(canon_source_file, &dependency_map, &UnstableFeatures::all())
-            .map_err(|diags| BuildError::Flattening(diags.to_string()))?;
+            .map_err(|diags| BuildError::CompilerDiagnostics(Box::new(diags)))?;
 
-        Ok(SourceEntry {
+        let entry = SourceEntry {
             cmr: ContractId::from_template(&template)?,
             content: flattened,
-        })
+        };
+
+        Ok((entry, template.raw_imports().to_vec()))
     }
 
     /// Every directory between `base_dir` and `source` becomes a module of the bindings.
@@ -264,14 +385,16 @@ impl ArtifactsGenerator {
             .truncate(true)
             .open(&output_file)?;
 
-        let pathdiff = pathdiff::diff_paths(&artifact.mirrored_path, root_dir).ok_or_else(|| {
-            BuildError::FailedToFindCorrectRelativePath {
+        let relative_to_root = |path: &Path| {
+            pathdiff::diff_paths(path, root_dir).ok_or_else(|| BuildError::FailedToFindCorrectRelativePath {
                 root_dir: root_dir.to_path_buf(),
-                simf_file: artifact.mirrored_path.clone(),
-            }
-        })?;
+                simf_file: path.to_path_buf(),
+            })
+        };
+        let target_simf = relative_to_root(&artifact.mirrored_path)?;
+        let raw_root = relative_to_root(&artifact.raw_root)?;
 
-        let code = Self::generate_simf_binding_code(&artifact.contract_name, &pathdiff)?;
+        let code = Self::generate_simf_binding_code(&artifact.contract_name, &target_simf, &raw_root)?;
 
         Self::expand_file(code, &mut file)?;
 
@@ -304,11 +427,17 @@ impl ArtifactsGenerator {
         Ok(())
     }
 
-    fn generate_simf_binding_code(contract_name: &str, target_simf: &Path) -> Result<TokenStream, BuildError> {
+    fn generate_simf_binding_code(
+        contract_name: &str,
+        target_simf: &Path,
+        raw_root: &Path,
+    ) -> Result<TokenStream, BuildError> {
         let program_name = construct_program_name(contract_name);
         let include_simf_source_const = convert_contract_name_to_contract_source_const(contract_name);
         let include_simf_module = convert_contract_name_to_contract_module(contract_name);
+        let include_simf_raw_sources_const = convert_contract_name_to_contract_raw_sources_const(contract_name);
         let target_simf_str = target_simf.to_string_lossy().into_owned();
+        let raw_root_str = raw_root.to_string_lossy().into_owned();
 
         let code = quote! {
             use simplex::include_simf;
@@ -323,13 +452,19 @@ impl ArtifactsGenerator {
                 program: Program,
             }
 
+            // TODO: refactor | bad design
             impl #program_name {
                 pub const SOURCE: &'static str = #include_simf_module::#include_simf_source_const;
+                /// The raw Simplicity files of the contract's `extern fn` declarations, by path relative
+                /// to the project root.
+                pub const RAW_SOURCES: &'static [(&'static str, &'static str)] =
+                    #include_simf_module::#include_simf_raw_sources_const;
 
                 #[must_use]
                 pub fn new(arguments: impl Into<Arguments>) -> Self {
                     Self {
-                        program: Program::new(Self::SOURCE, arguments.into()),
+                        program: Program::new(Self::SOURCE, arguments.into())
+                            .with_raw_sources(Self::RAW_SOURCES.iter().copied()),
                     }
                 }
 
@@ -398,7 +533,7 @@ impl ArtifactsGenerator {
                 }
             }
 
-            include_simf!(#target_simf_str);
+            include_simf!(#target_simf_str, raw_root = #raw_root_str);
         };
 
         Ok(code)
@@ -419,9 +554,120 @@ impl ArtifactsGenerator {
     }
 }
 
+/// A relative path as a raw-source key: `/` separators.
+fn to_key(path: &Path) -> Result<String, BuildError> {
+    let parts = path
+        .components()
+        .map(|c| match c {
+            Component::Normal(name) => name.to_str().map(str::to_owned),
+            Component::ParentDir => Some("..".to_owned()),
+            Component::CurDir => Some(".".to_owned()),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| BuildError::GenerationPath(format!("not a relative UTF-8 path: '{}'", path.display())))?;
+    Ok(parts.join("/"))
+}
+
+// TODO: change on the CMR
+fn sha256_hex(bytes: &[u8]) -> String {
+    use simplicityhl::simplicity::hashes::sha256;
+    sha256::Hash::hash(bytes).to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // TODO: refactor
+    #[test]
+    fn raw_diagnostics_are_preserved_before_artifacts_are_written() {
+        use simplicityhl::error::{Error, Location};
+        use simplicityhl::resolution::DependencyMapBuilder;
+
+        let root = std::env::temp_dir().join(format!("simplex-build-raw-{}", std::process::id()));
+        let src = root.join("simf");
+        let out = root.join("out");
+
+        fs::create_dir_all(src.join("nested")).unwrap();
+        fs::create_dir_all(&out).unwrap();
+        fs::write(
+            src.join("main.simf"),
+            "use crate::nested::lib::eq; fn main() { assert!(eq(1, 1)); }",
+        )
+        .unwrap();
+        fs::write(
+            src.join("nested/lib.simf"),
+            "#[path = \"eq.simpl\"] pub extern fn eq(a: u32, b: u32) -> u32;",
+        )
+        .unwrap();
+        fs::write(src.join("nested/eq.simpl"), "export := jet_eq_32 : (2^32 * 2^32) -> 2").unwrap();
+
+        let deps = DependencyMapBuilder::new().validate_deps().unwrap();
+        let build = || {
+            ArtifactsGenerator::generate_artifacts(
+                &root,
+                &out,
+                &src,
+                &[src.join("main.simf")],
+                &[src.join("nested/eq.simpl")],
+                &deps,
+            )
+        };
+        let error = build().unwrap_err();
+        let rendered = error.to_string();
+
+        assert!(
+            std::error::Error::source(&error)
+                .and_then(|source| source.downcast_ref::<Box<simplicityhl::error::DiagnosticManager>>())
+                .is_some()
+        );
+
+        let BuildError::CompilerDiagnostics(diags) = error else {
+            panic!("unexpected error");
+        };
+
+        let diag = diags
+            .diagnostics()
+            .iter()
+            .find(|d| matches!(d.error(), Error::SimplicityTypeMismatch { .. }))
+            .unwrap();
+        let Location::Code(span) = diag.location() else {
+            panic!("missing declaration span");
+        };
+        assert_eq!(
+            diags.sources().unwrap().path(span.file_id).unwrap().as_path(),
+            src.join("nested/lib.simf").canonicalize().unwrap()
+        );
+
+        for part in ["export", "nested/lib.simf", "expected structural", "found"] {
+            assert!(rendered.contains(part), "{rendered}");
+        }
+        assert!(!out.join("metadata.json").exists());
+        assert!(!out.join("simf/main.simf").exists());
+
+        fs::write(
+            src.join("nested/lib.simf"),
+            "#[path = \"eq.simpl\"] pub extern fn eq(a: u32, b: u32) -> bool;",
+        )
+        .unwrap();
+
+        build().unwrap();
+
+        assert!(out.join("metadata.json").exists());
+        // The raw file is mirrored beside the contract, and the flattened source names it relatively.
+        assert!(out.join("simf/nested/eq.simpl").exists());
+
+        let flattened = fs::read_to_string(out.join("simf/main.simf")).unwrap();
+        assert!(flattened.contains("path = \"nested/eq.simpl\""), "{flattened}");
+
+        let metadata: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(out.join("metadata.json")).unwrap()).unwrap();
+        assert!(metadata["sources"]["simplicityhl"]["main.simf"]["cmr"].is_string());
+        assert!(metadata["sources"]["simplicity"]["nested/eq.simpl"]["entries"]["export"].is_string());
+
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn directories_must_be_rust_identifiers() {
